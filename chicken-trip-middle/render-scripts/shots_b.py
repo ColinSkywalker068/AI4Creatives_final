@@ -200,6 +200,7 @@ def build12(OUT):
         P['__props__'] = {'Leg IK L': 1.0, 'Leg IK R': 1.0}
         return P
     Animator(rig).bake(1, 69, pose)
+    plant_feet(s, rig, 1, 69)
     cam = make_cam(s, '12 cam', 9.0)
     CX = Tr((1, -1.4), (36, 2.2, 'o'), (44, 2.3), (60, 0.6, 'io'), (67, 0.5), (69, 0.48))
     def cf(f):
@@ -249,7 +250,9 @@ def build13(OUT):
     arm_len = 1.078 + 0.989 + 0.437 + 0.38
     stretch = reach_len / arm_len
     print('KNOB arm', knob_a, 'stretch', stretch)
+    HR = [0.0] * 50; HD = [0.0] * 50          # solved: hand retract (stops ON the door), head duck (clears the lintel)
     def pose(f):
+        hr = HR[f]; hd = HD[f]
         P = base_pose_strut(f, 0.0, 0.0)
         sneak = ss((f - 18) / 8.0)
         P['Wing.L'] = {'r': (lerp(0.35, 0.15, sneak), lerp(0.2, -0.55, sneak), lerp(0.1, -0.2, sneak))}
@@ -257,9 +260,9 @@ def build13(OUT):
         reach = ss((f - 2) / 9.0) * (1 - ss((f - 24) / 8.0))
         push = ss((f - 14) / 6.0)
         peek = ss((f - 22) / 12.0)
-        P['Body'] = {'r': (0, -0.1 + 0.25 * peek, 0), 'l': (0.15 * peek, 0, -0.3 - 0.12 * peek)}
-        P['Wing.R'] = {'r': tuple(lerp((-0.2, -0.45, 0.15), tuple(q_reach), reach)), 's': (1, lerp(1.0, stretch * 1.02, reach), 1)}
-        P['Wing Tip.R'] = {'r': tuple(lerp((0, 0.55, -0.25), (0, 0.0, 0.0), reach)), 's': (1, lerp(1.0, stretch * 1.02 + 0.35 * push * reach, reach), 1)}
+        P['Body'] = {'r': (0, -0.1 + 0.25 * peek + 0.15 * hd, 0), 'l': (0.15 * peek, 0, -0.3 - 0.12 * peek - 1.6 * hd)}
+        P['Wing.R'] = {'r': tuple(lerp((-0.2, -0.45, 0.15), tuple(q_reach), reach)), 's': (1, lerp(1.0, stretch * 1.02, reach) * (1 - 0.3 * hr), 1)}
+        P['Wing Tip.R'] = {'r': tuple(lerp((0, 0.55, -0.25), (0, 0.0, 0.0), reach)), 's': (1, lerp(1.0, stretch * 1.02 + 0.35 * push * reach, reach) * (1 - 0.45 * hr), 1)}
         P['Wing edge.R'] = {'r': (0, 0.25 * (1 - reach) + 0.3 * push * reach, 0)}
         for c in (1, 2, 3):
             grip = ss((f - 9) / 3.0) * reach
@@ -269,7 +272,7 @@ def build13(OUT):
         for i in range(1, 6):
             P[f'Neck Bend 0{i}'] = {'r': (0, 0.05 + 0.11 * peek, 0.02 * math.sin(f * 0.3 + i) * (1 - peek)), 's': (1, 1 + 0.18 * peek, 1)}
         P['Neck'] = {'r': (0, 0.12 + 0.48 * peek, 0)}
-        P['Head'] = {'r': (0, -0.1 - 1.25 * peek, 0.15 * math.sin(f * 0.25) * (1 - peek) + 0.12 * math.sin(f * 0.35) * peek)}
+        P['Head'] = {'r': (0, -0.1 - 1.25 * peek - 0.35 * hd, 0.15 * math.sin(f * 0.25) * (1 - peek) + 0.12 * math.sin(f * 0.35) * peek)}
         pop = 1.0 + 0.2 * ss((f - 16) / 4.0)
         P['Eye.L'] = {'s': pop}; P['Eye.R'] = {'s': pop}
         for sd in 'LR':
@@ -282,6 +285,16 @@ def build13(OUT):
         P['__props__'] = {'Leg IK L': 1.0, 'Leg IK R': 1.0}
         return P
     Animator(rig).bake(1, 41, pose)
+    # ---- contact solve against box colliders (door leaf follows its swing; frame + lintel are static)
+    side = lambda f, dg: Vector((RX, RY, 1.0))
+    ch = [c for c in rig.children if c.type == 'MESH']
+    hand = [c for c in ch if ('claw' in c.name.lower()) and '.R ' in c.name]
+    head = [c for c in ch if any(k in c.name.lower() for k in ('comb', 'beak', 'mouth', 'eye white', 'pupil', 'wattle', 'tongue', 'eyelid'))]
+    cols = lambda *ns: [BoxCollider(D.objects[n]) for n in ns if n in D.objects]
+    def pose_h(f, p): HR[f] = p; return pose(f)
+    def pose_d(f, p): HD[f] = p; return pose(f)
+    solve_scalar(s, rig, 2, 26, pose_h, hand, cols('13 door leaf', '13 room jamb R', '13 room jamb L'), side, tag='13 hand/door')
+    solve_scalar(s, rig, 20, 41, pose_d, head, cols('13 room lintel', '13 room jamb R', '13 room jamb L'), side, tag='13 head/lintel')
     cam = make_cam(s, '13 cam', 6.5)
     def cf(f):
         tgt = Vector((dc.x - 0.15, dc.y - 1.0, 2.1 - 0.2 * ss((f - 20) / 15)))

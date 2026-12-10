@@ -11,6 +11,7 @@ RED = (0.95, 0.16, 0.10)
 LIGHT = Vector((0.55, -0.45, 0.75)).normalized()
 SKIN = dict(shadow='#5c0a14', mid='#b8211d', light='#ff5532', rim=(2.4, 0.75, 0.18))
 COMB = dict(shadow='#2a0306', mid='#6e0b12', light='#a8161a', rim=(1.6, 0.3, 0.1))
+OCHRE = dict(shadow='#b86a12', mid='#e9a82a', light='#ffd767', rim=(2.2, 1.5, 0.4))
 EYE = dict(shadow='#d98a10', mid='#ffc93a', light='#fff3a0', rim=(2.6, 2.0, 0.6), boost=1.9)
 
 
@@ -70,11 +71,13 @@ def giant_skin(src, name, pal, var=1.0):
 def giant_mats(prefix):
     """Map original material name -> giant version."""
     m = {}
-    for i, n in enumerate(['Feather 0', 'Feather 1', 'Feather 2', 'Feather 3', 'Feather 4']):
-        m[n] = giant_skin(n, f'{prefix} • {n}', SKIN, (1.0, 0.94, 1.05, 0.9, 0.98)[i])
-    for n in ['Comb 0', 'Comb 1', 'Comb 2', 'Comb 3']:
-        m[n] = giant_skin(n, f'{prefix} • {n}', COMB)
-    m['Eggshell highlight'] = giant_skin('Eggshell highlight', f'{prefix} • glowing eye', EYE)
+    skin = giant_skin(cel_of('Feather 1').name, f'{prefix} • skin', SKIN)
+    for n in ['Feather 0', 'Feather 1', 'Feather 2', 'Feather 3', 'Feather 4']: m[n] = skin
+    comb = giant_skin(cel_of('Comb 1').name, f'{prefix} • comb', COMB)
+    for n in ['Comb 0', 'Comb 1', 'Comb 2', 'Comb 3']: m[n] = comb
+    ochre = giant_skin(cel_of('Ochre 1').name, f'{prefix} • ochre', OCHRE)
+    for n in ['Ochre 0', 'Ochre 1', 'Ochre 2', 'Ochre 3']: m[n] = ochre
+    m['Eggshell highlight'] = giant_skin(cel_of('Eggshell highlight').name, f'{prefix} • glowing eye', EYE)
     return m
 
 
@@ -132,12 +135,7 @@ def make_giant(scene, name, prefix='GIANT', mats=None, aura=0.07):
         if 'Pupil' in o.name: o.hide_render = True
         if o.data.shape_keys and 'Squint' in o.data.shape_keys.key_blocks:
             o.data.shape_keys.key_blocks['Squint'].value = 0.55
-        if o.name.startswith('Welded torso'):
-            for p in o.data.polygons: p.use_smooth = True
-            sub = o.modifiers.new('Smooth muscles', 'SUBSURF'); sub.levels = sub.render_levels = 1
-            # keep order: Armature -> Subsurf -> Ink outline
-            types = [md.type for md in o.modifiers]
-            o.modifiers.move(len(types) - 1, types.index('ARMATURE') + 1)
+        for sl in o.material_slots: sl.link = 'DATA'          # giant uses its own red skin, not the rooster cel
     if aura:
         giant_aura(scene, kids, name + ' aura', [(1, aura)])
     return rig, kids, mats
@@ -230,8 +228,26 @@ def fracture(srcs, center, n=8, seed=0, dest=None, extra=(), jitter=0.3, tag='sh
     return out
 
 
-def debris(objs, f_hit, center, power=1.0, seed=0, spin=6.0, g=0.035, horiz=(1, 1), up=1.0, fmax=80, push=(0, 0, 0), shrink=0):
+def debris(objs, f_hit, center, power=1.0, seed=0, spin=6.0, g=0.035, horiz=(1, 1), up=1.0, fmax=80, push=(0, 0, 0), shrink=0,
+           ground=0.0):
+    """Shards fly out from `center`, then real convex-hull rigid-body contact with the ground (bounce, skid, settle)."""
     rnd = random.Random(seed)
+    if ground is not None:
+        vel, angv = {}, {}
+        for o in objs:
+            Pp = (o.parent.matrix_world @ o.matrix_parent_inverse) if o.parent else Matrix.Identity(4)
+            d = ((Pp @ o.matrix_basis).translation - Vector(center)); d.z = max(d.z, 0.2); d.normalize()
+            vel[o] = Vector((d.x * horiz[0], d.y * horiz[1], 0)) * power * rnd.uniform(0.12, 0.3) + Vector((0, 0, up * power * rnd.uniform(0.15, 0.35))) + Vector(push) * rnd.uniform(0.7, 1.3)
+            angv[o] = Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1))) * spin * 0.02
+            s0 = Vector(o.scale)
+            key_xf(o, f_hit, loc=Vector(o.location), rot=Vector(o.rotation_euler))
+            if shrink:
+                key_xf(o, f_hit, scale=tuple(s0))
+                for f in range(f_hit + 1, fmax):
+                    o.scale = s0 * max(0.0, 1 - 0.75 * ss((f - f_hit) / shrink)); o.keyframe_insert('scale', frame=f)
+        convex_ground_sim(objs, f_hit, fmax - 1, vel, angv, ground=ground, g=g)
+        for o in objs: linearize(o)
+        return
     for o in objs:
         p0 = Vector(o.location); r0 = Vector(o.rotation_euler); s0 = Vector(o.scale)
         d = (Vector(o.matrix_world.translation) - Vector(center)); d.z = max(d.z, 0.2)
@@ -739,8 +755,191 @@ def build20(OUT):
             ex, ez = decay_shake(f, a + 2, 0.08, dur=6, seed=a); dx += ex; dz += ez
         return tuple(eye + Vector((dx, 0, dz))), look_rot(eye, tgt), lerp(7.0, 20.0, w)
     bake_cam(cam, 1, 41, cf)
+    sky_push_back(s, '01 • Sky and dawn', s.camera, 7.5)
     s.render.filepath = OUT + '/D20/'
     return s
+
+
+# ---------------------------------------------------------------- explosions that leave a hole
+def house_parts(objs, card_name, sfx):
+    """All print layers of one village house (by its gable card bbox). Returns (cards, small bits)."""
+    g = [o for o in objs.values() if o.name == f'Gable ink silhouette{card_name} {sfx}'][0]
+    bb = [g.matrix_world @ Vector(c) for c in g.bound_box]
+    x0, x1 = min(p.x for p in bb) - 0.05, max(p.x for p in bb) + 0.05; yg = bb[0].y
+    cards, bits = [], []
+    for o in objs.values():
+        if o.type != 'MESH' or o.name.startswith(('Leaf', 'Green leaf')): continue
+        c = sum((o.matrix_world @ Vector(v) for v in o.bound_box), Vector()) / 8
+        if x0 <= c.x <= x1 and abs(c.y - yg) < 0.12:
+            (bits if o.name.startswith('Shutter slat') else cards).append(o)
+    zt = max((o.matrix_world @ Vector(v)).z for o in cards for v in o.bound_box)
+    return cards, bits, (x0, x1, yg, zt)
+
+
+def palm_parts(objs, ids, sfx):
+    import re
+    out = []
+    for o in objs.values():
+        m = re.match(r'(?:Leaf ink silhouette|Leaf midrib)\.(\d+) ' + sfx + '$', o.name)
+        if m and int(m.group(1)) in ids: out.append(o); continue
+        m = re.match(r'Green leaf print\.(\d+) ' + sfx + '$', o.name)
+        if m and int(m.group(1)) // 2 in ids: out.append(o)
+    return out
+
+
+RUIN_ZB = 1.05
+
+
+def _stump_cuts(hx, zb, th):
+    cc = Vector((hx, 0, zb))
+    nR = Vector((-math.sin(th), 0, math.cos(th))); nL = Vector((math.sin(th), 0, math.cos(th)))
+    return cc, nR, nL
+
+
+def ruin(fx, cards, box, hx, tag, F_on, N, seed=0, smoke_from=None):
+    """What is left: jagged V-shaped stumps of the walls, glowing torn edges, a smouldering rubble mound,
+    licking flames and a smoke column rising until the end of the shot."""
+    x0, x1, yg, zt = box
+    rnd = random.Random(seed)
+    zb = RUIN_ZB; th = math.radians(38)
+    cc, nR, nL = _stump_cuts(hx, zb, th)
+    stumps = [p for p in (mesh_piece(o, [(cc, -nR), (cc, -nL)], f'{tag} stump {o.name[:16]}', fx) for o in cards) if p]
+    for o in stumps: key_vis(o, F_on)
+    ember = paper_mat('FX • ember glow', (2.4, 0.7, 0.12), (3.0, 1.3, 0.3))
+    soot = paper_mat('FX • soot', *tone('#231512', 0.7, 1.1))
+    smoke = paper_mat('FX • smoke', *tone('#8a7a70', 0.72, 1.08))
+    # glowing torn edge along the V cut
+    for sd in (-1, 1):
+        L = (x1 - x0) / 2 + 0.3; pts = []
+        for q in range(9):
+            u = q / 8; x = hx + sd * L * u
+            pts.append(Vector((x, yg - 0.07, zb + math.tan(th) * L * u + rnd.uniform(-0.06, 0.06))))
+        vs = []; fs = []
+        for q, p in enumerate(pts):
+            w = 0.07 + 0.03 * rnd.random(); vs += [tuple(p + Vector((0, 0, -w))), tuple(p + Vector((0, 0, w)))]
+        for q in range(len(pts) - 1): fs.append((2 * q, 2 * q + 2, 2 * q + 3, 2 * q + 1))
+        e = mesh_obj(f'{tag} torn edge {sd}', vs, fs, [ember], fx); key_vis(e, F_on)
+    # rubble mound: jagged dark heap with an ember rim, in front of the stumps
+    W = (x1 - x0) * 0.62; vs = [(hx, yg - 0.1, 0.2)]
+    n = 18
+    for i in range(n + 1):
+        a = math.pi * i / n; r = W * (0.8 + 0.25 * rnd.random())
+        vs.append((hx - math.cos(a) * r, yg - 0.1, 0.2 + math.sin(a) * (0.9 + 0.5 * rnd.random()) * (0.4 + 0.6 * math.sin(a))))
+    fs = [(0, i, i + 1) for i in range(1, n + 1)]
+    heap = mesh_obj(f'{tag} rubble', vs, fs, [soot], fx)
+    rim = mesh_obj(f'{tag} rubble rim', [(x, y + 0.03, z if i == 0 else z + 0.12) for i, (x, y, z) in enumerate(vs)], fs, [ember], fx)
+    for o in (heap, rim):
+        key_xf(o, F_on, scale=(1, 1, 0.2)); key_xf(o, F_on + 4, scale=(1, 1, 1)); key_vis(o, F_on)
+    for o in (heap,): outline(o, 0.03)
+    # flames licking up from the rubble (flicker by rescaling every other frame)
+    fire = paper_mat('FX • fire', (2.0, 0.75, 0.12), (2.8, 1.3, 0.25))
+    for j in range(7):
+        x = hx + rnd.uniform(-W * 0.8, W * 0.8)
+        fl = mesh_obj(f'{tag} flame {j}', [(-0.25, 0, 0), (0.25, 0, 0), (rnd.uniform(-0.15, 0.15), 0, 1.0), (0.12, 0, 0.45), (-0.12, 0, 0.5)],
+                      [(0, 1, 3), (0, 3, 2), (0, 2, 4)], [fire], fx)
+        fl.location = (x, yg - 0.15, 0.8 + 0.3 * rnd.random()); outline(fl, 0.03)
+        h = rnd.uniform(0.6, 1.3)
+        for f in range(F_on, N + 1):
+            k = h * (0.75 + 0.45 * rnd.random()) * min(1, (f - F_on + 1) / 3)
+            fl.scale = (0.9 + 0.3 * rnd.random(), 1, k); fl.keyframe_insert('scale', frame=f)
+        key_vis(fl, F_on)
+    # smoke column: puffs keep rising from the heap and spreading
+    f_start = F_on if smoke_from is None else smoke_from
+    for j in range(14):
+        o = cloud_obj(f'{tag} smoke {j}', fx, [smoke], seed=500 + j + seed); o.rotation_euler = (math.pi / 2, 0, rnd.uniform(-0.4, 0.4))
+        outline(o, 0.03)
+        f0 = f_start + j * 3 - 18; base = Vector((hx + rnd.uniform(-0.6, 0.6), yg + 0.2, 1.4))
+        drift = Vector((rnd.uniform(0.2, 0.6), 0, 0))
+        for f in range(max(f0, 1), N + 1):
+            u = (f - f0) / 26.0
+            if u > 1.15: break
+            o.location = base + Vector((0, 0, 4.2 * u)) + drift * u * 2; o.scale = (max(0.02, (0.6 + 1.2 * u) * (1 - ss((u - 0.8) / 0.35))),) * 3
+            o.keyframe_insert('location', frame=f); o.keyframe_insert('scale', frame=f)
+        key_vis(o, max(f0, F_on, 1), f0 + 31)
+    return stumps
+
+
+def blast(s, cam, fx, cards, bits, box, hit, F, N, tag, seed=0, away=Vector((1, 0, 0)), size=1.0, crot=None, extra_shatter=()):
+    """Full explosion at frame F: 1-frame ink impact frame + white flash, fireball (core/flame/ember) turning
+    into a rising smoke mushroom, ground shockwave, screen-facing shock circle, embers, shards of the house
+    and leaves a ruin (stumps, rubble, flames, smoke)."""
+    from shots_c import glow_mat, screen_layer, screen_pt
+    x0, x1, yg, zt = box
+    rnd = random.Random(seed)
+    hx = hit.x
+    # --- the house shatters above the V-shaped stump
+    zb = RUIN_ZB; th = math.radians(38); cc, nR, nL = _stump_cuts(hx, zb, th)
+    upper = fracture(cards, Vector((hx, 0, hit.z)), n=11, seed=seed + 1, dest=fx, tag=f'{tag} shard', extra=[[(cc, nR)], [(cc, nL), (cc, -nR)]])
+    upper += fracture(list(extra_shatter), Vector((hx, 0, hit.z)), n=4, seed=seed + 2, dest=fx, tag=f'{tag} leaf')
+    for o in cards + list(bits) + list(extra_shatter): key_vis(o, None, F)
+    for o in upper: key_vis(o, F)
+    debris(upper, F, Vector((hx, yg, hit.z)) - away * 1.4 + Vector((0, 0, -1.0)), power=4.4 * size, seed=seed, spin=15, g=0.06,
+           horiz=(2.6, 0.3), up=0.85, fmax=N + 1, push=tuple(away * 0.3 + Vector((0, -0.12, 0))), shrink=16)
+    ruin(fx, cards, box, hx, tag, F, N, seed=seed)
+    # --- fireball
+    core = paper_mat('FX • fire core', (2.6, 2.3, 1.3), (3.4, 3.1, 2.0))
+    fire = paper_mat('FX • fire', (2.0, 0.75, 0.12), (2.8, 1.3, 0.25))
+    red = paper_mat('FX • ember red', (1.4, 0.18, 0.06), (2.2, 0.45, 0.12))
+    smoke = paper_mat('FX • smoke', *tone('#8a7a70', 0.72, 1.08))
+    layers = [(core, 5, 0.95, -1.6, (0, 2, 5, 8)), (fire, 7, 1.35, -1.3, (0, 2, 7, 11)),
+              (red, 7, 1.6, -1.0, (1, 3, 9, 14)), (smoke, 8, 1.1, 0.3, (4, 9, None, None))]
+    c0 = Vector((hx, yg, hit.z + 0.3))
+    for li, (mat, cnt, R, dy, (a, b, c, d)) in enumerate(layers):
+        for j in range(cnt):
+            o = cloud_obj(f'{tag} fireball {li}.{j}', fx, [mat], seed=seed * 10 + li * 20 + j); o.rotation_euler = (math.pi / 2, 0, rnd.uniform(0, 6))
+            if li: outline(o, 0.035)
+            ang = rnd.uniform(0, 2 * math.pi); off = Vector((math.cos(ang) * R * 0.55, dy, math.sin(ang) * R * 0.45 + 0.3 * li)) * size
+            r = R * rnd.uniform(0.7, 1.0) * size
+            key_xf(o, F + a, loc=tuple(c0), scale=0.15)
+            key_xf(o, F + b, loc=tuple(c0 + off), scale=r)
+            if c is not None:
+                key_xf(o, F + c, loc=tuple(c0 + off * 1.25 + Vector((0, 0, 0.9))), scale=r * 1.1)
+                key_xf(o, F + d, loc=tuple(c0 + off * 1.4 + Vector((0, 0, 1.8))), scale=0.02)
+                key_vis(o, F + a, F + d + 1)
+            else:      # smoke mushroom keeps rising and spreading to the end
+                top = c0 + away * 1.2 + Vector((off.x * 1.3, off.y, 4.0 + 0.8 * math.sin(ang) + 0.3 * j / cnt))
+                key_xf(o, N, loc=tuple(top + Vector((0, 0, 0.8))), scale=r * 1.25)
+                key_vis(o, F + a)
+    # --- shockwaves
+    cream = paper_mat('FX • shock cream', (1.5, 1.4, 1.1), (1.9, 1.8, 1.45))
+    for j in range(2):
+        g = ring_mesh(f'{tag} ground wave {j}', fx, cream, r=0.07); g.location = (hx, yg - 0.3, 0.15)
+        key_xf(g, F + j * 2, scale=(0.6, 0.4, 1)); key_xf(g, F + j * 2 + 9, scale=(11 * size, 3.5 * size, 0.3)); key_vis(g, F + j * 2, F + j * 2 + 10)
+        o = ring_mesh(f'{tag} shock circle {j}', fx, cream if j else D.materials['Print black'], r=0.05); outline(o, 0.02)
+        o.location = c0 + Vector((0, -2.0, 0)); o.rotation_euler = crot
+        key_xf(o, F + j, scale=(0.4, 0.4, 1)); key_xf(o, F + j + 6, scale=(3.8 * size, 3.8 * size, 0.4)); key_vis(o, F + j, F + j + 7)
+    dome_m = glow_mat(f'FX • {tag} dome', '#fff1c8', 0.0)
+    mx = [n_ for n_ in dome_m.node_tree.nodes if n_.type == 'MIX_SHADER'][0]
+    for f_, v in ((F, 0.0), (F + 1, 0.3), (F + 4, 0.0)):
+        mx.inputs['Fac'].default_value = v; mx.inputs['Fac'].keyframe_insert('default_value', frame=f_)
+    dome = prim('sphere', f'{tag} dome', fx, loc=tuple(c0), mats=[dome_m])
+    key_xf(dome, F, scale=0.5); key_xf(dome, F + 4, scale=5.5 * size); key_vis(dome, F, F + 5)
+    # --- embers
+    gold = paper_mat('FX • energy gold', (1.6, 0.95, 0.2), (2.4, 1.7, 0.5))
+    for j in range(26):
+        o = prim('cube', f'{tag} ember {j}', fx, scale=(0.12, 0.12, 0.12), mats=[gold if j % 2 else red])
+        v = Vector((rnd.uniform(-1, 1) * 0.55 + away.x * 0.25, -rnd.uniform(0.05, 0.25), rnd.uniform(0.25, 0.7))) * size
+        for f_ in range(F, min(N, F + 24) + 1):
+            tt = f_ - F
+            o.location = c0 + v * tt + Vector((0, 0, -0.022 * tt * tt)); o.rotation_euler = (tt * 0.4, tt * 0.3, j)
+            o.scale = (0.13 * (1 - tt / 26),) * 3
+            o.keyframe_insert('location', frame=f_); o.keyframe_insert('rotation_euler', frame=f_); o.keyframe_insert('scale', frame=f_)
+        key_vis(o, F, F + 24)
+    # --- impact frame: one frame of black with a white burst at the hit, then a white flash
+    scr = screen_layer(s, cam, 1, N)
+    hp = screen_pt(s, cam, c0, F)
+    blk = prim('plane', f'{tag} impact black', fx, loc=(0, 0, 0.01), scale=(1.3, 0.8, 1), mats=['Print black']); blk.parent = scr
+    key_vis(blk, F, F + 1)
+    wm = paper_mat('FX • impact white', (2.2, 2.15, 2.0), (2.6, 2.55, 2.4))
+    st = star_burst(fx, f'{tag} impact star', spikes=17, r0=0.22, r1=1.0, mat=wm, seed=seed + 9); st.parent = scr
+    st.location = (hp.x, hp.y, 0.02); st.scale = (0.55,) * 3; key_vis(st, F, F + 1)
+    fm = glow_mat(f'FX • {tag} flash', '#fff6dc', 0.0)
+    mix = [n_ for n_ in fm.node_tree.nodes if n_.type == 'MIX_SHADER'][0]
+    for f_, v in ((F, 0.0), (F + 1, 0.5), (F + 2, 0.2), (F + 3, 0.0)):
+        mix.inputs['Fac'].default_value = v; mix.inputs['Fac'].keyframe_insert('default_value', frame=f_)
+    fl = prim('plane', f'{tag} flash', fx, loc=(0, 0, 0.03), scale=(1.3, 0.8, 1), mats=[fm]); fl.parent = scr
+    key_vis(fl, F + 1, F + 5)
+    s.frame_set(1)
 
 
 def build21(OUT):
@@ -751,8 +950,9 @@ def build21(OUT):
     def centre(o):
         bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
         return sum(bb, Vector()) / 8
-    hit_objs = [o for o in objs.values() if 3.2 <= centre(o).x <= 7.0 and 4.3 <= centre(o).y <= 5.6]
-    print('HIT OBJS', len(hit_objs))
+    cards, bits, box = house_parts(objs, '.002', '21')
+    palms = palm_parts(objs, {4, 5, 6, 7}, '21')
+    print('PUNCH house', len(cards), len(bits), 'palms', len(palms), [round(v, 2) for v in box])
     target = Vector((5.1, 5.4, 1.6))
     Mrig = Matrix.Translation((RX, RY, RZ)) @ Matrix.Rotation(-math.pi / 2, 4, 'Z') @ Matrix.Scale(k, 4)
     tgt_a = Mrig.inverted() @ target
@@ -788,28 +988,6 @@ def build21(OUT):
         P['__props__'] = {'Leg IK L': 1.0, 'Leg IK R': 1.0}
         return P
     Animator(rig).bake(1, 35, pose)
-    # keep stacked print layers (ink backing + paint) together: one empty per house / leaf
-    import re
-    def gkey(o):
-        n = o.name
-        m = re.search(r'Leaf (?:ink silhouette|midrib)\.(\d+)', n)
-        if m: return 'leaf%d' % int(m.group(1))
-        m = re.search(r'Green leaf print\.(\d+)', n)
-        if m: return 'leaf%d' % (int(m.group(1)) // 2)
-        return 'house'
-    groups = {}
-    for o in hit_objs: groups.setdefault(gkey(o), []).append(o)
-    pieces = []
-    for gk, gl in groups.items():
-        cen = sum((centre(o) for o in gl), Vector()) / len(gl)
-        e = D.objects.new('21 debris ' + gk, None); objs[e.name] = e
-        list(gl[0].users_collection)[0].objects.link(e); e.location = cen
-        for o in gl:
-            mw = o.matrix_world.copy(); o.parent = e; o.matrix_parent_inverse = e.matrix_world.inverted()
-        pieces.append(e)
-    print('DEBRIS GROUPS', {k: len(v) for k, v in groups.items()})
-    hit_objs = pieces
-    debris(hit_objs, F_HIT, target + Vector((0, 0, 1.5)), power=1.2, seed=21, spin=8, g=0.035, horiz=(1.6, 0.3), up=0.55, fmax=F_HIT + 15, push=(0.25, -0.05, 0), shrink=16)
     fx = coll(s, '21 fx')
     cam = make_cam(s, '21 cam', 9.5)
     ceye = Vector((1.2, -25.0, 6.7)); ctgt = Vector((2.0, 6.0, 4.7))
@@ -817,25 +995,12 @@ def build21(OUT):
     def cf(f):
         tgt = ctgt + Vector((0, 0, 0.8 * (1 - ss((f - W) / 4)) - 0.3 * ss((f - W - 2) / 4) + 0.9 * ss((f - F_HIT - 6) / 13)))
         eye = tgt + (ceye - ctgt)
-        dx, dz = decay_shake(f, F_HIT, 0.4, dur=14, freq=1.2, seed=11)
+        dx, dz = decay_shake(f, F_HIT, 0.85, dur=18, freq=1.2, seed=11)
         return tuple(eye + Vector((dx, 0, dz))), look_rot(eye, tgt, roll=0.015 * dx), 17.0 - 2.3 * ss((f - 1) / (W + 2.0)) + 0.8 * EASE['back'](clamp((f - F_HIT) / 4))
     bake_cam(cam, 1, 35, cf)
     crot = Euler(look_rot(ceye, ctgt))
-    for j, (sc, col, ofs) in enumerate(((2.0, 'FIELD • Sunlit harvest', 0.0), (2.7, 'Print black', -0.05))):
-        b = star_burst(fx, f'21 ink hit {j}', spikes=11 + j, r0=0.45, r1=1.0, mat=col, seed=j)
-        b.location = target + Vector((0, -1.5 - ofs, 0.6)); b.rotation_euler = crot
-        key_xf(b, F_HIT, scale=0.2 * sc); key_xf(b, F_HIT + 2, scale=sc); key_xf(b, F_HIT + 6, scale=sc * 1.15)
-        key_vis(b, F_HIT, F_HIT + 6 - j)
-    puff = paper_mat('SLAM • dust cloud', *tone('#f0dfb6', 0.78, 1.1))
-    rnd = random.Random(212)
-    for j in range(10):
-        o = cloud_obj(f'21 dust {j}', fx, [puff], seed=j); o.location = tuple(target); o.rotation_euler = (math.pi / 2, 0, 0); outline(o, 0.04)
-        a = rnd.uniform(0, math.pi); d = Vector((math.cos(a), 0, math.sin(a) * 0.6))
-        r = rnd.uniform(0.4, 0.8); f0 = F_HIT + rnd.randint(0, 2)
-        key_xf(o, f0, loc=tuple(target), scale=0.05)
-        key_xf(o, f0 + 5, loc=tuple(target + d * rnd.uniform(1.5, 2.6) + Vector((0, -1.0, 0))), scale=r * 1.3)
-        key_xf(o, f0 + 18, loc=tuple(target + d * rnd.uniform(2.6, 3.4) + Vector((0, -1.0, 0.6))), scale=0.02)
-        key_vis(o, f0, f0 + 19)
+    blast(s, cam, fx, cards, bits, box, target, F_HIT, 35, '21', seed=21, away=Vector((1, 0, 0)), size=1.0, crot=crot, extra_shatter=palms)
+    sky_push_back(s, '01 • Sky and dawn', s.camera, 6.0)
     s.render.filepath = OUT + '/D21/'
     return s
 
@@ -869,6 +1034,7 @@ def build22(OUT):
         jx = 0.01 * math.sin(f * 1.5) * (1 - back)
         return tuple(eye + Vector((jx, 0, 0))), look_rot(eye, tgt), lerp(2.6, 7.0, EASE['io5'](back))
     bake_cam(cam, 1, 20, cf)
+    sky_push_back(s, '01 • Sky and dawn', s.camera, 6.5)
     s.render.filepath = OUT + '/D22/'
     return s
 
@@ -887,15 +1053,14 @@ def build23(OUT):
         bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
         return sum(bb, Vector()) / 8
     # the victim: the cream cottage right of centre (house .002) -- clear the palm that hides it
-    card = ('Gable ink silhouette', 'House front', 'Village roof paint', 'Window recess', 'Painted shutter')
-    house = [o for o in objs.values() if o.type == 'MESH' and o.name.endswith('.002 23') and o.name.startswith(card)]
-    slats = [o for o in objs.values() if re.match(r'Shutter slat\.01[0-4] 23$', o.name)]
     for o in objs.values():
         if re.match(r'(Leaf ink silhouette|Leaf midrib)\.00[4-7] 23$|Green leaf print\.0(0[89]|1[0-5]) 23$', o.name):
-            o.hide_render = True; o.hide_viewport = True
-    print('LASH house', len(house), 'slats', len(slats))
-    hc = sum((centre(o) for o in house), Vector()) / len(house)
-    target = Vector((hc.x, RY, 2.6))
+            o.hide_render = True; o.hide_viewport = True                  # palm already blown away by the punch
+    old_cards, old_bits, old_box = house_parts(objs, '.002', '23')        # cottage destroyed in shot 21
+    for o in old_cards + old_bits: o.hide_render = True; o.hide_viewport = True
+    cards, bits, box = house_parts(objs, '.004', '23')                    # the tall house next to it is the victim
+    print('LASH house', len(cards), len(bits), [round(v, 2) for v in box])
+    target = Vector(((box[0] + box[1]) / 2, RY, 2.5))
 
     def pose(f):
         P = bulk(1.0)
@@ -938,15 +1103,6 @@ def build23(OUT):
     print('LASH head at hit', tuple(round(v, 2) for v in head_at(F_HIT)), 'rig', pos, 'curl', curl)
     path = [head_at(f, q / 4.0) for f in range(W + 2, F_HIT) for q in range(4)] + [head_at(F_HIT)]
 
-    # smashed house: shatter every print layer of the cottage into matching shards around the impact
-    dest = list(house[0].users_collection)[0]
-    shards = fracture(house, Vector((target.x, 0, target.z + 0.2)), n=11, seed=231, dest=dest, tag='23 shard')
-    for o in house: key_vis(o, None, F_HIT)
-    for o in shards: key_vis(o, F_HIT)
-    for o in slats: key_vis(o, None, F_HIT + 1)
-    print('LASH shards', len(shards))
-    debris(shards, F_HIT, Vector((target.x - 2.2, RY, target.z - 1.0)), power=3.8, seed=23, spin=12, g=0.05, horiz=(2.6, 0.3), up=0.7,
-           fmax=N + 1, push=(0.4, -0.1, 0), shrink=18)
     fx = coll(s, '23 fx')
     cam = make_cam(s, '23 cam', 22.0)
     ceye_off = Vector((0, -30, 1.4))
@@ -954,7 +1110,7 @@ def build23(OUT):
     def cf(f):
         follow = ss((f - W + 4) / 12.0)
         tgt = Vector((0.2 + 1.2 * follow, RY, 5.0 - 0.3 * follow))
-        dx, dz = decay_shake(f, F_HIT, 0.45, dur=16, freq=1.1, seed=23)
+        dx, dz = decay_shake(f, F_HIT, 0.9, dur=18, freq=1.1, seed=23)
         osc = 23.5 - 1.0 * follow + 0.9 * EASE['back'](clamp((f - F_HIT) / 4.0)) - 0.6 * ss((f - F_HIT - 7) / 34)
         eye = tgt + ceye_off
         return tuple(eye + Vector((dx, 0, dz))), look_rot(eye, tgt, roll=0.012 * dx), osc
@@ -975,22 +1131,9 @@ def build23(OUT):
             cu.keyframe_insert('bevel_factor_start', frame=f); cu.keyframe_insert('bevel_factor_end', frame=f)
         key_vis(o, W, F_HIT + 9)
 
-    for j, (sc, col, ofs) in enumerate(((3.4, 'FIELD • Sunlit harvest', 0.0), (4.4, 'Print black', -0.05))):
-        b = star_burst(fx, f'23 ink hit {j}', spikes=11 + j, r0=0.45, r1=1.0, mat=col, seed=30 + j)
-        b.location = target + Vector((0.3, -1.4 - ofs, 0.2)); b.rotation_euler = crot
-        key_xf(b, F_HIT, scale=0.2 * sc); key_xf(b, F_HIT + 2, scale=sc); key_xf(b, F_HIT + 6, scale=sc * 1.15)
-        key_vis(b, F_HIT, F_HIT + 7 - j)
-    puff = paper_mat('SLAM • dust cloud', *tone('#f0dfb6', 0.78, 1.1))
-    rnd = random.Random(232)
-    for j in range(12):
-        o = cloud_obj(f'23 dust {j}', fx, [puff], seed=40 + j); o.rotation_euler = (math.pi / 2, 0, 0); outline(o, 0.04)
-        a = rnd.uniform(-0.3, math.pi + 0.3); d = Vector((math.cos(a), 0, abs(math.sin(a)) * 0.5))
-        r = rnd.uniform(0.5, 0.95); f0 = F_HIT + rnd.randint(0, 3)
-        base = target + Vector((0, -1.2, -1.2))
-        key_xf(o, f0, loc=tuple(base), scale=0.05)
-        key_xf(o, f0 + 6, loc=tuple(base + d * rnd.uniform(1.4, 2.4)), scale=r * 1.3)
-        key_xf(o, f0 + 26, loc=tuple(base + d * rnd.uniform(2.6, 3.6) + Vector((0, 0, 1.0))), scale=0.02)
-        key_vis(o, f0, f0 + 27)
+    ruin(fx, old_cards, old_box, 5.1, '23 old', 1, N, seed=7, smoke_from=1)
+    blast(s, cam, fx, cards, bits, box, target, F_HIT, N, '23', seed=23, away=Vector((1, 0, 0)), size=1.15, crot=crot)
+    sky_push_back(s, '01 • Sky and dawn', s.camera, 4.0)
     s.render.filepath = OUT + '/D23/'
     return s
 

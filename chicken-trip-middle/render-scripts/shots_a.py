@@ -136,6 +136,7 @@ def build(S_OUT):
         return P
 
     Animator(rig).bake(45, 125, pose)
+    plant_feet(s, rig, 57, 125)
     # IK on from 45 (props keyed in bake); make sure f44 and earlier stay FK
     rig['Leg IK L'] = 0.0; rig['Leg IK R'] = 0.0
     rig.keyframe_insert('["Leg IK L"]', frame=44); rig.keyframe_insert('["Leg IK R"]', frame=44)

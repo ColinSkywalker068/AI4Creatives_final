@@ -335,3 +335,251 @@ class Gait:
         rel = Matrix.Rotation(-yw, 2) @ rel
         az = (self.g + 0.2 * self.k + w.z - rootz) / self.k
         return (rel.x / self.k, rel.y / self.k, az), u
+
+# ---------------------------------------------------------------- model refinement (all rooster copies inherit it)
+LIGHT_DIR = Vector((0.55, -0.45, 0.75)).normalized()
+REFINE_SKIP = ('brow', 'catchlight', 'crease', 'deep mouth', 'eyelid')
+
+
+def cel_mat(src, name, shadow, mid, light):
+    """Paper material with soft 3-band cel shading from the smoothed normals (keeps the paper grain)."""
+    if name in D.materials: return D.materials[name]
+    m = D.materials[src].copy(); m.name = name; nt = m.node_tree; N = nt.nodes; L = nt.links
+    em = [n for n in N if n.type == 'EMISSION'][0]; noise = [n for n in N if n.type == 'TEX_NOISE'][0]
+    geo = N.new('ShaderNodeNewGeometry')
+    dot = N.new('ShaderNodeVectorMath'); dot.operation = 'DOT_PRODUCT'; dot.inputs[1].default_value = tuple(LIGHT_DIR)
+    L.new(geo.outputs['Normal'], dot.inputs[0])
+    mr = N.new('ShaderNodeMapRange'); mr.inputs['From Min'].default_value = -1.0; mr.inputs['From Max'].default_value = 1.0
+    L.new(dot.outputs['Value'], mr.inputs['Value'])
+    cel = N.new('ShaderNodeValToRGB'); cr = cel.color_ramp; cr.interpolation = 'EASE'
+    cr.elements[0].position = 0.30; cr.elements[0].color = (*shadow, 1)
+    cr.elements[1].position = 0.40; cr.elements[1].color = (*mid, 1)
+    e = cr.elements.new(0.74); e.color = (*mid, 1)
+    e = cr.elements.new(0.82); e.color = (*light, 1)
+    L.new(mr.outputs['Result'], cel.inputs['Fac'])
+    grain = N.new('ShaderNodeMapRange'); grain.inputs['To Min'].default_value = 0.92; grain.inputs['To Max'].default_value = 1.07
+    L.new(noise.outputs['Fac'], grain.inputs['Value'])
+    mul = N.new('ShaderNodeMixRGB'); mul.blend_type = 'MULTIPLY'; mul.inputs['Fac'].default_value = 1.0
+    L.new(cel.outputs['Color'], mul.inputs['Color1']); L.new(grain.outputs['Result'], mul.inputs['Color2'])
+    L.new(mul.outputs['Color'], em.inputs['Color'])
+    return m
+
+
+def _ramp_ends(name):
+    r = [n for n in D.materials[name].node_tree.nodes if n.type == 'VALTORGB'][0].color_ramp
+    return tuple(r.elements[0].color[:3]), tuple(r.elements[-1].color[:3])
+
+
+def cel_of(base):
+    nm = 'CEL • ' + base
+    if nm in D.materials: return D.materials[nm]
+    d, l = _ramp_ends(base)
+    lp = lambda a, b, w: tuple(x + (y - x) * w for x, y in zip(a, b))
+    return cel_mat(base, nm, lp(d, l, 0.42), lp(d, l, 0.72), lp(d, l, 0.95))
+
+
+CEL_MAP = {**{f'Feather {i}': 'Feather 1' for i in range(5)}, **{f'Ochre {i}': 'Ochre 1' for i in range(4)},
+           **{f'Comb {i}': 'Comb 1' for i in range(4)}, 'Eggshell highlight': 'Eggshell highlight'}
+
+
+def refine_rig(rig, levels=2):
+    """Smooth, subdivided, cel-shaded rooster: rounder eyes/beak/comb, no faceted patchwork."""
+    if rig.get('refined'): return
+    for c in rig.children:
+        if c.type != 'MESH': continue
+        nm = c.name.lower()
+        if 'comb' in nm:                      # keep the sculpted crown: round its edges instead of melting it
+            for p in c.data.polygons: p.use_smooth = True
+            sub = c.modifiers.new('Refine', 'BEVEL'); sub.offset_type = 'PERCENT'; sub.width_pct = 22; sub.segments = 3
+            sub.limit_method = 'ANGLE'; sub.harden_normals = True
+            types = [md.type for md in c.modifiers]
+            c.modifiers.move(len(types) - 1, types.index('ARMATURE') + 1 if 'ARMATURE' in types else 0)
+        elif not any(k in nm for k in REFINE_SKIP):
+            for p in c.data.polygons: p.use_smooth = True
+            sub = c.modifiers.new('Refine', 'SUBSURF'); sub.levels = sub.render_levels = levels
+            sub.quality = 3
+            types = [md.type for md in c.modifiers]
+            c.modifiers.move(len(types) - 1, types.index('ARMATURE') + 1 if 'ARMATURE' in types else 0)
+        for i, sl in enumerate(c.material_slots):
+            if sl.material and sl.material.name in CEL_MAP:
+                mat = cel_of(CEL_MAP[sl.material.name]); sl.link = 'OBJECT'; sl.material = mat
+    rig['refined'] = 1
+
+
+refine_rig(RIG0)
+
+
+# ---------------------------------------------------------------- collision: SDF colliders + per-frame solvers
+class BoxCollider:
+    """Oriented-box signed distance (from the object's local bound box, follows its animation).
+    Pushes out through the face that looks toward `side` (the character's side), so thin walls never push through."""
+    def __init__(self, obj, pad=0.0, min_half=0.06):
+        self.o = obj; self.pad = pad; self.min_half = min_half
+
+    def update(self, dg):
+        e = self.o.evaluated_get(dg); M = e.matrix_world
+        bb = [Vector(c) for c in e.bound_box]
+        lo = Vector((min(v.x for v in bb), min(v.y for v in bb), min(v.z for v in bb)))
+        hi = Vector((max(v.x for v in bb), max(v.y for v in bb), max(v.z for v in bb)))
+        loc, rot, sca = M.decompose()
+        self.R = rot.to_matrix(); self.Ri = self.R.transposed()
+        c = (lo + hi) / 2; h = (hi - lo) / 2
+        self.c = M @ c
+        self.h = Vector((max(abs(h[i] * sca[i]) + self.pad, self.min_half) for i in range(3)))
+
+    def push(self, p, side):
+        """None if p is outside, else the world vector that moves p out (toward `side`)."""
+        q = self.Ri @ (p - self.c); h = self.h
+        if abs(q.x) >= h.x or abs(q.y) >= h.y or abs(q.z) >= h.z: return None
+        s = self.Ri @ (side - self.c)
+        best = None
+        for i in range(3):
+            for sg in (1, -1):
+                if s[i] * sg <= 0 and abs(s[i]) > h[i]: continue          # face points away from the character
+                d = h[i] - sg * q[i]
+                if best is None or d < best[0]: best = (d, i, sg)
+        if best is None: return None
+        d, i, sg = best; n = Vector((0, 0, 0)); n[i] = sg
+        return self.R @ (n * d)
+
+
+def eval_verts(objs, dg):
+    out = []
+    for o in objs:
+        e = o.evaluated_get(dg); m = e.to_mesh(); mw = e.matrix_world
+        out += [mw @ v.co for v in m.vertices]; e.to_mesh_clear()
+    return out
+
+
+def penetration(scene, f, chars, cols, side_fn):
+    """Deepest push vector of any character vertex inside any collider at frame f."""
+    bpy.context.window.scene = scene; scene.frame_set(f); dg = bpy.context.evaluated_depsgraph_get()
+    for c in cols: c.update(dg)
+    side = side_fn(f, dg); best = Vector((0, 0, 0))
+    for p in eval_verts([o for o in chars if not o.hide_render], dg):
+        for c in cols:
+            v = c.push(p, side)
+            if v is not None and v.length > best.length: best = v
+    return best
+
+
+def _smooth_max(vals, win=2, blur=2):
+    n = len(vals); m = [max(vals[max(0, i - win):i + win + 1]) for i in range(n)]
+    out = []
+    for i in range(n):
+        ws = [(math.exp(-((j - i) / max(blur, 1e-3)) ** 2), m[j]) for j in range(max(0, i - 2 * blur), min(n, i + 2 * blur + 1))]
+        out.append(max(m[i] * 0.85, sum(w * v for w, v in ws) / sum(w for w, _ in ws)))
+    return out
+
+
+def solve_scalar(scene, rig, f0, f1, pose_p, chars, cols, side_fn, tol=0.01, it=7, tag=''):
+    """Per frame, smallest p in [0,1] that clears penetration (bisection), then smoothed in time and re-baked.
+    pose_p(f, p) -> pose dict (p=0: authored pose, p=1: fully corrected)."""
+    A = Animator(rig); ps = []
+    for f in range(f0, f1 + 1):
+        A.bake(f, f, lambda ff: pose_p(ff, 0.0))
+        if penetration(scene, f, chars, cols, side_fn).length <= tol: ps.append(0.0); continue
+        lo, hi = 0.0, 1.0
+        for _ in range(it):
+            mid = (lo + hi) / 2; A.bake(f, f, lambda ff: pose_p(ff, mid))
+            if penetration(scene, f, chars, cols, side_fn).length <= tol: hi = mid
+            else: lo = mid
+        ps.append(hi)
+    ps = _smooth_max(ps)
+    A.bake(f0, f1, lambda ff: pose_p(ff, ps[ff - f0]))
+    res = max(penetration(scene, f, chars, cols, side_fn).length for f in range(f0, f1 + 1))
+    print(f'SOLVE {tag} p max {max(ps):.2f} residual {res:.3f}')
+    return ps
+
+
+def solve_offset(scene, rig, f0, f1, pose_off, chars, cols, side_fn, tol=0.01, it=6, horizontal=True, margin=0.04, tag=''):
+    """Per frame root offset that pushes the character out of the colliders (SDF push-out), smoothed and re-baked.
+    pose_off(f, Vector) -> pose dict."""
+    A = Animator(rig); offs = []
+    for f in range(f0, f1 + 1):
+        off = Vector((0, 0, 0))
+        for _ in range(it):
+            A.bake(f, f, lambda ff: pose_off(ff, off))
+            v = penetration(scene, f, chars, cols, side_fn)
+            if horizontal: v.z = 0
+            if v.length <= tol: break
+            off = off + v + v.normalized() * margin
+        offs.append(off)
+    xs = _smooth_max([abs(o.x) for o in offs]); ys = _smooth_max([abs(o.y) for o in offs])
+    sm = [Vector((math.copysign(xs[i], offs[i].x or 1), math.copysign(ys[i], offs[i].y or 1), offs[i].z)) for i in range(len(offs))]
+    # keep sign consistent with the strongest push in the neighbourhood
+    sgx = math.copysign(1, sum(o.x for o in offs) or 1); sgy = math.copysign(1, sum(o.y for o in offs) or 1)
+    sm = [Vector((sgx * xs[i], sgy * ys[i], offs[i].z)) for i in range(len(offs))]
+    A.bake(f0, f1, lambda ff: pose_off(ff, sm[ff - f0]))
+    res = max(penetration(scene, f, chars, cols, side_fn).length for f in range(f0, f1 + 1))
+    print(f'SOLVE {tag} offset max {max(v.length for v in sm):.2f} residual {res:.3f}')
+    return sm
+
+
+def plant_feet(scene, rig, f0, f1, ground=0.0, tol=0.004, sides='LR'):
+    """Raise each Foot IK target so the (subdivided, outlined) foot sole rests on the ground instead of sinking."""
+    feet = {sd: [c for c in rig.children if c.type == 'MESH' and ('foot.' + sd).lower() in c.name.lower()] for sd in sides}
+    fixed = 0
+    for f in range(f0, f1 + 1):
+        for _ in range(2):
+            bpy.context.window.scene = scene; scene.frame_set(f); dg = bpy.context.evaluated_depsgraph_get()
+            moved = False
+            for sd in sides:
+                vs = eval_verts(feet[sd], dg)
+                if not vs: continue
+                low = min(v.z for v in vs)
+                if low < ground - tol:
+                    pb = rig.pose.bones[f'Foot IK.{sd}']
+                    dz_arm = rig.matrix_world.inverted().to_3x3() @ Vector((0, 0, ground - low))
+                    M = pb.matrix.copy(); M.translation += dz_arm; pb.matrix = M
+                    pb.keyframe_insert('location', frame=f); moved = True; fixed += 1
+            if not moved: break
+    print(f'PLANT {rig.name} corrections {fixed}')
+
+
+def sky_push_back(scene, coll_name, cam, dist, frame=1):
+    """Swap a shared backdrop collection for a scene-local copy pushed back along the (ortho) view axis:
+    nothing moves on screen, but the giant can no longer poke through the sky cards."""
+    src = D.collections[coll_name]
+    if coll_name in [c.name for c in scene.collection.children]: scene.collection.children.unlink(src)
+    dst = D.collections.new(f'{coll_name} • {scene.name[:2]} far'); scene.collection.children.link(dst)
+    piv = D.objects.new(f'{scene.name[:2]} sky push', None); dst.objects.link(piv)
+    bpy.context.window.scene = scene; scene.frame_set(frame); dg = bpy.context.evaluated_depsgraph_get()
+    d = cam.evaluated_get(dg).matrix_world.to_quaternion() @ Vector((0, 0, -1))
+    piv.location = d * dist
+    m = {}
+    for o in src.all_objects:
+        c = o.copy(); dst.objects.link(c); m[o] = c
+    for o, c in m.items():
+        if o.parent in m: c.parent = m[o.parent]
+        elif o.parent is None: c.parent = piv; c.matrix_parent_inverse = Matrix.Identity(4)
+    return piv
+
+
+def convex_ground_sim(objs, f_hit, f_end, vel, angv, ground=0.0, g=0.06, rest=0.32, fric=0.72, spin_damp=0.65):
+    """Rigid-body flight for debris with convex-hull vs ground-plane contact: falls, bounces, tumbles, skids, settles.
+    vel/angv: dict obj -> world Vector per frame. Keys location/rotation in each object's parent space."""
+    for o in objs:
+        me = o.data
+        Ppar = (o.parent.matrix_world @ o.matrix_parent_inverse) if o.parent else Matrix.Identity(4)
+        Mw = Ppar @ o.matrix_basis                   # fresh even when matrix_world is not evaluated yet
+        Pinv = Ppar.inverted()
+        loc, rot, sca = Mw.decompose()
+        hull = [Vector((v.co.x * sca.x, v.co.y * sca.y, v.co.z * sca.z)) for v in me.vertices]
+        if len(hull) > 64: hull = hull[::max(1, len(hull) // 64)]
+        pos = loc.copy(); R = rot.to_matrix(); v = vel[o].copy(); w = angv[o].copy(); resting = False
+        prev_e = o.rotation_euler.copy()
+        for f in range(f_hit + 1, f_end + 1):
+            if not resting:
+                v.z -= g; pos += v
+                if w.length > 1e-6: R = Matrix.Rotation(w.length, 3, w.normalized()) @ R
+                low = min((R @ h).z for h in hull) + pos.z
+                if low < ground:
+                    pos.z += ground - low
+                    if v.z < 0: v.z = -v.z * rest
+                    v.x *= fric; v.y *= fric; w *= spin_damp
+                    if v.length < 0.02 and w.length < 0.02: resting = True; v = Vector((0, 0, 0)); w = Vector((0, 0, 0))
+            Mw = Matrix.Translation(pos) @ R.to_4x4() @ Matrix.Diagonal((*sca, 1))
+            L = Pinv @ Mw; l, r, _s = L.decompose()
+            o.location = l; e = r.to_euler('XYZ', prev_e); o.rotation_euler = e; prev_e = e
+            o.keyframe_insert('location', frame=f); o.keyframe_insert('rotation_euler', frame=f)

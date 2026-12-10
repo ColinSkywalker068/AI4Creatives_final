@@ -212,6 +212,89 @@ def interior_scene(name, n):
     R = build_room(); s.collection.children.link(R['dest'])
     return s, R
 
+def vignette(scr, dest, tag, keys, hexc='#090c12', r0=0.55, r1=1.4):
+    """Screen-space soft vignette; strength keyed on value node 'AMT'."""
+    m = D.materials.new(f'FX • {tag} vignette'); m.use_nodes = True; nt = m.node_tree; N = nt.nodes; L = nt.links
+    for n in list(N): N.remove(n)
+    out = N.new('ShaderNodeOutputMaterial'); em = N.new('ShaderNodeEmission'); em.inputs['Color'].default_value = (*hex2lin(hexc), 1)
+    tr = N.new('ShaderNodeBsdfTransparent'); mx = N.new('ShaderNodeMixShader')
+    tc = N.new('ShaderNodeTexCoord')
+    sub = N.new('ShaderNodeVectorMath'); sub.operation = 'SUBTRACT'; sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+    mul2 = N.new('ShaderNodeVectorMath'); mul2.operation = 'MULTIPLY'; mul2.inputs[1].default_value = (2.0, 2.0, 0.0)
+    ln = N.new('ShaderNodeVectorMath'); ln.operation = 'LENGTH'
+    L.new(tc.outputs['Generated'], sub.inputs[0]); L.new(sub.outputs['Vector'], mul2.inputs[0]); L.new(mul2.outputs['Vector'], ln.inputs[0])
+    mr = N.new('ShaderNodeMapRange'); mr.inputs['From Min'].default_value = r0; mr.inputs['From Max'].default_value = r1
+    mr.interpolation_type = 'SMOOTHSTEP'
+    amt = N.new('ShaderNodeValue'); amt.name = 'AMT'
+    mul = N.new('ShaderNodeMath'); mul.operation = 'MULTIPLY'; mul.use_clamp = True
+    L.new(ln.outputs['Value'], mr.inputs['Value']); L.new(mr.outputs['Result'], mul.inputs[0]); L.new(amt.outputs[0], mul.inputs[1])
+    L.new(mul.outputs[0], mx.inputs['Fac']); L.new(tr.outputs[0], mx.inputs[1]); L.new(em.outputs[0], mx.inputs[2]); L.new(mx.outputs[0], out.inputs[0])
+    m.surface_render_method = 'BLENDED'
+    for f, v in keys:
+        amt.outputs[0].default_value = v; amt.outputs[0].keyframe_insert('default_value', frame=f)
+    pl = prim('plane', f'{tag} vignette', dest, loc=(0, 0, 0.0005), scale=(1.06, 0.6, 1), mats=[m]); pl.parent = scr
+    return pl
+
+
+def wall_depth(s, cam, f, near, fallback):
+    """Distance along the view axis to the first surface farther than `near` (the back wall)."""
+    bpy.context.window.scene = s; s.frame_set(f)
+    dg = bpy.context.evaluated_depsgraph_get()
+    mw = cam.matrix_world; o = mw.translation.copy(); d = (mw.to_quaternion() @ Vector((0, 0, -1))).normalized()
+    p = o.copy(); best = None
+    for _ in range(12):
+        hit, loc, nrm, idx, ob, _m = s.ray_cast(dg, p, d, distance=200)
+        if not hit: break
+        dist = (loc - o).dot(d)
+        if dist > near: best = dist; break
+        p = loc + d * 0.02
+    return best if best else fallback
+
+
+def ray_backdrop(s, cam, dest, tag, F, N, depth, center, n=26, cols=('#7d1216', '#2a070c'), spin=0.004):
+    """Crimson/dark radial burst that wipes open behind the subject at frame F (camera-locked, at `depth`)."""
+    lay = screen_layer(s, cam, 1, N, depth=depth)
+    mats = [paper_mat(f'FX • drama {i}', *tone(cols[i], 0.8, 1.1)) for i in range(2)]
+    piv = D.objects.new(f'{tag} drama pivot', None); dest.objects.link(piv); piv.parent = lay
+    for i in range(n):
+        a0 = 2 * math.pi * i / n; a1 = 2 * math.pi * (i + 1) / n
+        w = mesh_obj(f'{tag} drama ray {i}', [(0, 0, 0), (1.6 * math.cos(a0), 1.6 * math.sin(a0), 0), (1.6 * math.cos(a1), 1.6 * math.sin(a1), 0)],
+                     [(0, 1, 2)], [mats[i % 2]], dest)
+        w.parent = piv
+    for f in range(F - 1, N + 1):
+        u = EASE['back'](clamp((f - F + 1) / 4.0))
+        piv.location = (center[0], center[1], 0); piv.scale = (max(0.001, u),) * 3
+        piv.rotation_euler = (0, 0, spin * (f - F))
+        piv.keyframe_insert('location', frame=f); piv.keyframe_insert('scale', frame=f); piv.keyframe_insert('rotation_euler', frame=f)
+    for o in [piv] + list(piv.children): key_vis(o, F)
+    return piv
+
+
+def gloom_lines(scr, dest, tag, F, N, n=18, seed=0):
+    """Manga 'gloom' lines dropping from the top of frame."""
+    rnd = random.Random(seed); ink = D.materials['Print black']
+    for i in range(n):
+        x = -0.5 + (i + rnd.uniform(0.15, 0.85)) / n; L_ = rnd.uniform(0.08, 0.24); w = rnd.uniform(0.004, 0.009)
+        o = mesh_obj(f'{tag} gloom {i}', [(-w, 0, 0), (w, 0, 0), (0, -L_, 0)], [(0, 1, 2)], [ink], dest); o.parent = scr
+        f0 = F + rnd.randint(0, 4)
+        for f in range(f0, N + 1):
+            u = EASE['o'](clamp((f - f0) / 5.0))
+            o.location = (x + 0.002 * math.sin(f * 0.7 + i), 0.29 + 0.2 * (1 - u), 0.003); o.keyframe_insert('location', frame=f)
+        key_vis(o, f0)
+
+
+def spot_cone(dest, tag, keys):
+    """Scene-local brighter copy of the lamp cone (the shared room cone stays untouched)."""
+    src = D.objects['lamp light cone']
+    c = src.copy(); dest.objects.link(c); c.parent = src.parent; c.matrix_parent_inverse = src.matrix_parent_inverse.copy()
+    m = glow_mat(f'INTERIOR • {tag} spot', '#ffe7a0', 0.0); c.data = src.data.copy(); c.data.materials.clear(); c.data.materials.append(m)
+    c.scale = (0.98, 0.98, 1.0)
+    mix = [n for n in m.node_tree.nodes if n.type == 'MIX_SHADER'][0]
+    for f, v in keys:
+        mix.inputs['Fac'].default_value = v; mix.inputs['Fac'].keyframe_insert('default_value', frame=f)
+    return c
+
+
 def build14(OUT):
     s, R = interior_scene('14 • Steps inside', 40)
     gx0, gx1, WY = R['door']; TX, TY, TZ = R['T']
@@ -220,7 +303,9 @@ def build14(OUT):
     A = Vector(((gx0 + gx1) / 2, WY + 2.2)); Bp = Vector((-3.6, 2.4))
     PX = Tr((1, A.x), (24, Bp.x, 'o'), (40, Bp.x + 0.1))
     PY = Tr((1, A.y), (24, Bp.y, 'o'), (40, Bp.y))
-    def root(f): return (PX(f), PY(f))
+    OFF = {}
+    def root(f):
+        o = OFF.get(f, Vector((0, 0, 0))); return (PX(f) + o.x, PY(f) + o.y)
     walk_yaw = math.atan2(Bp.y - A.y, Bp.x - A.x)
     YAW = Tr((1, walk_yaw), (22, walk_yaw), (34, 0.25, 'io'), (40, 0.2))
     steps = [('R', -1, 4, None, 0.75), ('L', 4.5, 10, None, 0.75), ('R', 10.5, 16, None, 0.7), ('L', 16.5, 22, None, 0.55),
@@ -244,11 +329,34 @@ def build14(OUT):
         P['__props__'] = {'Leg IK L': 1.0, 'Leg IK R': 1.0}
         return P
     Animator(rig).bake(1, 40, pose)
+    # ---- walk through the doorway without clipping the frame/walls: SDF push-out of the root, then plant the feet
+    cols = [BoxCollider(o) for o in R['dest'].all_objects if o.type == 'MESH'
+            and any(o.name.startswith(k) for k in ('door frame', 'back wall', 'wainscot', 'side wall', 'skirting'))]
+    def pose_off(f, v): OFF[f] = v; return pose(f)
+    solve_offset(s, rig, 1, 30, pose_off, [c for c in rig.children if c.type == 'MESH'], cols,
+                 lambda f, dg: Vector((PX(f), PY(f), 1.0)), tag='14 doorway')
+    plant_feet(s, rig, 1, 40)
     cam = make_cam(s, '14 cam', 15.0)
     def cf(f):
-        tgt = Vector((-0.2 + 0.4 * ss(f / 40), 2.0, 3.4)); eye = tgt + Vector((0, -30, 4.2))
-        return tuple(eye), look_rot(eye, tgt), 15.6 - 0.8 * ss(f / 40)
+        push = ss((f - 18) / 22.0)
+        tgt = Vector((-0.2 + 0.4 * ss(f / 40) + 1.6 * push, 2.0, 3.4 - 0.3 * push)); eye = tgt + Vector((0, -30, 4.2))
+        return tuple(eye), look_rot(eye, tgt), 15.6 - 0.8 * ss(f / 40) - 2.6 * push
     bake_cam(cam, 1, 40, cf)
+    fx = coll(s, '14 fx')
+    scr = screen_layer(s, cam, 1, 40)
+    vignette(scr, fx, '14', [(1, 0.0), (17, 0.0), (22, 1.0), (40, 1.0)], hexc='#05070b', r0=0.4, r1=1.2)
+    spot_cone(fx, '14', [(1, 0.0), (17, 0.0), (19, 0.28), (22, 0.2), (40, 0.22)])
+    def head14(f):
+        bpy.context.window.scene = s; s.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get(); r = rig.evaluated_get(dg)
+        return screen_pt(s, cam, r.matrix_world @ r.pose.bones['Head'].tail, f)
+    q = bang_text(fx, '14 ?', '?'); q.parent = scr
+    for f in range(28, 41):
+        c = head14(f); sc = 0.075 * EASE['back2'](clamp((f - 28) / 4.0))
+        q.location = (c.x + 0.03, c.y + 0.07 + 0.004 * math.sin(f * 0.9), 0.004); q.scale = (sc,) * 3
+        q.rotation_euler = (0, 0, 0.15 * math.sin(f * 0.6))
+        q.keyframe_insert('location', frame=f); q.keyframe_insert('scale', frame=f); q.keyframe_insert('rotation_euler', frame=f)
+    key_vis(q, 28)
     s.render.filepath = OUT + '/C14/'
     return s
 
@@ -269,6 +377,7 @@ def screen_layer(s, cam, f0, f1, depth=1.0):
     """Empty parented to the ortho camera, scaled each frame by ortho_scale, so children live in normalized
     frame coordinates: x in [-0.5, 0.5], y in [-0.28, 0.28], z = 0 at `depth` in front of the lens."""
     e = D.objects.new(cam.name + ' screen', None); s.collection.objects.link(e); e.parent = cam
+    bpy.context.window.scene = s
     for f in range(f0, f1 + 1):
         s.frame_set(f); o = cam.data.ortho_scale
         e.location = (0, 0, -depth); e.scale = (o, o, o)
@@ -279,7 +388,7 @@ def screen_layer(s, cam, f0, f1, depth=1.0):
 
 def screen_pt(s, cam, p, f):
     from bpy_extras.object_utils import world_to_camera_view
-    s.frame_set(f); uv = world_to_camera_view(s, cam, p)
+    bpy.context.window.scene = s; s.frame_set(f); uv = world_to_camera_view(s, cam, p)
     return Vector(((uv.x - 0.5), (uv.y - 0.5) * ASPECT))
 
 
@@ -411,6 +520,14 @@ def build15(OUT):
         p = r.matrix_world @ r.pose.bones['Head'].head
         return screen_pt(s, cam, p, f)
     shock_take(s, cam, head15, 25, 61, '15', seed=15)
+    fx15 = coll(s, '15 drama')
+    bpy.context.window.scene = s; s.frame_set(25); dg = bpy.context.evaluated_depsgraph_get()
+    dist = (cam.evaluated_get(dg).matrix_world.translation - tgt0.lerp(head, 0.5)).length
+    dep = wall_depth(s, cam, 25, dist + 1.2, dist + 3.0) - 0.15
+    print('DRAMA15 depth', round(dist, 2), round(dep, 2))
+    h = head15(25)
+    ray_backdrop(s, cam, fx15, '15', 25, 61, dep, ((h.x + 0.15) * 0.5, h.y * 0.5))
+    vignette(screen_layer(s, cam, 1, 61, depth=0.9), fx15, '15', [(1, 0.15), (24, 0.25), (25, 0.7), (61, 0.6)], hexc='#14060a')
     s.render.filepath = OUT + '/C15/'
     return s
 
@@ -422,10 +539,22 @@ def build16(OUT):
     def cf(f):
         ang = math.radians(-12 + 6 * ss(f / 64))
         eye = c + Vector((math.sin(ang) * 14, -math.cos(ang) * 14, 7.5))
-        z = 2.9 - 0.45 * ss(f / 32) - 0.45 * EASE['back'](clamp((f - 32) / 5.0)) - 0.3 * ss((f - 37) / 27)
-        dx, dz = decay_shake(f, 32, 0.025, dur=10, seed=6)
+        z = 2.9 - 0.45 * ss(f / 32) - 0.2 * EASE['back'](clamp((f - 23) / 3.0)) - 0.6 * EASE['back'](clamp((f - 32) / 4.0)) - 0.25 * ss((f - 37) / 27)
+        dx, dz = decay_shake(f, 32, 0.06, dur=12, seed=6)
+        dx2, dz2 = decay_shake(f, 23, 0.03, dur=8, seed=61); dx += dx2; dz += dz2
         tgt = c + Vector((0, 0, 0.45 * ss(f / 64)))
         return tuple(eye + Vector((dx, 0, dz))), look_rot(eye, tgt, roll=math.radians(-3 * ss((f - 32) / 10))), z
     bake_cam(cam, 1, 64, cf)
+    fx = coll(s, '16 drama')
+    dist = (cam.matrix_world.translation - c).length if False else None
+    bpy.context.window.scene = s; s.frame_set(23); dg = bpy.context.evaluated_depsgraph_get()
+    dist = (cam.evaluated_get(dg).matrix_world.translation - c).length
+    dep = dist + 1.3
+    rp = screen_pt(s, cam, c, 23)
+    ray_backdrop(s, cam, fx, '16', 23, 64, dep, (rp.x, rp.y), n=30, cols=('#5a0a10', '#12060a'), spin=-0.006)
+    scr = screen_layer(s, cam, 1, 64)
+    gloom_lines(scr, fx, '16', 23, 64, seed=16)
+    beat = [(1, 0.3), (22, 0.35), (23, 0.95), (27, 0.5), (31, 0.55), (32, 1.0), (36, 0.6), (57, 0.6), (58, 1.0), (62, 0.65), (64, 0.65)]
+    vignette(scr, fx, '16', beat, hexc='#3a0508', r0=0.35, r1=1.3)
     s.render.filepath = OUT + '/C16/'
     return s
